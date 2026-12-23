@@ -35,10 +35,28 @@ async function safeEqual(a, b) {
   return d === 0;
 }
 
+// Ingreso único del SGC (portada): un pase de rol Dirección da acceso de lectura a esta app;
+// editar solo si su permiso en sgc_permisos lo dice. La clave de administrador (X-Clave) sigue igual.
+const APP_SGC = 'a20';
+async function sha256hex(t) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(t))));
+  return [...h].map(x => x.toString(16).padStart(2, '0')).join('');
+}
 async function requireAdmin(req, env) {
   const given = req.headers.get('X-Clave');
   const admin = await secret(env.ADMIN_KEY);
-  if (!given || !admin || !(await safeEqual(given, admin))) throw new HttpError(401, 'Clave incorrecta.');
+  if (given && admin && (await safeEqual(given, admin))) return 'admin';
+  const tok = (req.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!tok) throw new HttpError(401, 'Clave incorrecta.');
+  const sql = neon(await secret(env.DATABASE_URL));
+  const r = await sql.query(`select coalesce(p.permiso, 'ver') as permiso from sgc_sesiones s
+      join sgc_usuarios u on u.email = s.email and u.activo
+      left join sgc_permisos p on p.rol = u.rol and p.app = $2
+      where s.token_hash = $1 and s.expira > now()`, [await sha256hex(tok), APP_SGC]);
+  if (!r.length) throw new HttpError(401, 'Tu sesión terminó. Volvé a ingresar desde la portada del SGC.');
+  if (r[0].permiso === 'ninguno') throw new HttpError(403, 'No tenés acceso a esta app.');
+  if (req.method !== 'GET' && r[0].permiso !== 'editar') throw new HttpError(403, 'Tu acceso es de solo lectura en esta app.');
+  return 'direccion';
 }
 
 function corsHeaders(req, env) {
@@ -46,7 +64,7 @@ function corsHeaders(req, env) {
   const origin = req.headers.get('Origin');
   const h = {
     'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Clave',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Clave, Authorization',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
   };
